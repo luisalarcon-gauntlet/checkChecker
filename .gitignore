@@ -1,0 +1,7 @@
+.env
+data/
+bin/
+reports/test_output.txt
+reports/coverage.out
+reports/coverage.html
+*.db

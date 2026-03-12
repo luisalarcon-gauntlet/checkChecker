@@ -1,0 +1,107 @@
+---
+name: Project Workflow & AI Behavior
+description: How Cursor AI should behave when generating code for this project
+globs:
+  - "**/*"
+alwaysApply: true
+---
+
+# Project Workflow Rules for Cursor AI
+
+## TDD Is Mandatory — No Exceptions
+
+Before writing ANY implementation file, you MUST:
+
+1. **Write the test file first** (`_test.go`)
+2. **Confirm the test would fail** (describe what error it would produce)
+3. **Write the minimum implementation** to make it pass
+4. **Run `go test ./... -race`** — confirm GREEN before proceeding
+
+If a user asks you to "write a service" or "implement a feature", your FIRST action
+is always to write the test file. Say: "I'll write the tests first, then implement."
+
+Never skip this. Never say "I'll add tests later."
+
+---
+
+## File Creation Order (Per Phase)
+
+Always create files in this order within each phase:
+```
+1. _test.go file  ← FIRST, always
+2. interface definitions (if new interfaces needed)
+3. implementation .go file
+4. HTTP handler .go file (if applicable)
+5. handler_test.go file
+```
+
+---
+
+## Docker Is the Target Runtime
+
+All code must run correctly inside the Docker container defined in `docker-compose.yml`.
+When writing any file path, use container paths:
+```go
+// ✅ Use env var (maps to /app/data inside container)
+dbPath := os.Getenv("DB_PATH") // resolves to /app/data/deposits.db
+
+// ❌ Never hardcode host paths
+dbPath := "./data/deposits.db" // breaks in container if working dir differs
+```
+
+SQLite requires CGO. Always remind the user:
+- `CGO_ENABLED=1` for local builds
+- Docker handles this automatically via the alpine gcc install in the builder stage
+
+---
+
+## When Adding a New Package
+
+Checklist before writing any code:
+- [ ] Does it need an interface defined at the consumer level?
+- [ ] Does it have a corresponding `_test.go` file?
+- [ ] Does it avoid importing from sibling packages directly?
+- [ ] Does it accept `context.Context` on all IO methods?
+- [ ] Does it use `int64` cents for all money?
+- [ ] Does it use `slog` for logging (no `fmt.Println` in production code)?
+
+---
+
+## Error Messages
+
+When a business rule fails, always return structured errors that map to API responses:
+```go
+// Business rule errors should be descriptive enough for the API to surface to users
+var ErrDepositLimitExceeded = errors.New("funding: deposit amount exceeds $5,000 limit")
+
+// HTTP handlers convert these to:
+// { "error": "deposit_limit_exceeded", "message": "Deposit amount exceeds the $5,000 limit" }
+```
+
+---
+
+## Never Do These Things
+
+- ❌ Write implementation before tests
+- ❌ Use `float64` for money amounts
+- ❌ Update `transfer.Status` directly — always use `FSM.Transition()`
+- ❌ Import a package that creates a circular dependency
+- ❌ Use `fmt.Println` for logging in production code (use `slog`)
+- ❌ Hardcode file paths (use env vars)
+- ❌ Skip error handling (`_` for errors is forbidden)
+- ❌ Use `t.Skip()` without a comment explaining why
+- ❌ Write tests that depend on other tests having run first
+- ❌ Store money as anything other than `int64` cents
+
+---
+
+## Commit Message Style
+
+When suggesting git commits, use conventional commits:
+```
+feat(funding): add deposit limit business rule
+test(funding): add test for deposit limit enforcement
+fix(fsm): prevent invalid Completed→Approved transition
+docs(architecture): add state machine diagram
+chore(docker): optimize multi-stage build layers
+```

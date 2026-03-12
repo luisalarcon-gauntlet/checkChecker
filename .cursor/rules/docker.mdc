@@ -1,0 +1,256 @@
+---
+name: Docker & Deployment
+description: All services must run in Docker containers. One-command setup via docker compose up.
+globs:
+  - "Dockerfile"
+  - "docker-compose.yml"
+  - "Makefile"
+  - ".env*"
+alwaysApply: true
+---
+
+# Docker & Deployment Rules
+
+## THE PRIME DIRECTIVE
+**The entire application MUST run with a single command: `docker compose up --build`**
+No manual steps. No "first install X, then Y". Clone + one command = running system.
+
+## Container Architecture
+
+This is a modular monolith. It runs as a SINGLE container:
+```
+┌─────────────────────────────────────┐
+│         docker compose              │
+│  ┌──────────────────────────────┐   │
+│  │   app container (Go server)  │   │
+│  │   - REST API (:8080)         │   │
+│  │   - Operator Web UI          │   │
+│  │   - All internal services    │   │
+│  └──────────┬───────────────────┘   │
+│             │ volume mount          │
+│  ┌──────────▼───────────────────┐   │
+│  │   ./data/ (host volume)      │   │
+│  │   - deposits.db (SQLite)     │   │
+│  │   - settlement/ (X9 files)   │   │
+│  └──────────────────────────────┘   │
+└─────────────────────────────────────┘
+```
+
+**Why single container?**
+- SQLite is a file-based DB — no network connection needed, no separate DB container
+- Eliminates Docker networking complexity for a portfolio project
+- Operator UI is served by the same Go binary (embedded or static file serve)
+- Matches the modular monolith architecture
+
+## Dockerfile Requirements
+
+The Dockerfile MUST use a multi-stage build:
+
+```dockerfile
+# Stage 1: Builder
+FROM golang:1.22-alpine AS builder
+
+# Install gcc for SQLite CGO compilation
+RUN apk add --no-cache gcc musl-dev
+
+WORKDIR /app
+
+# Copy dependency files first (Docker layer caching optimization)
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Copy source code
+COPY . .
+
+# Build binary with CGO enabled (required for go-sqlite3)
+RUN CGO_ENABLED=1 GOOS=linux go build -o bin/server ./cmd/server
+
+# Stage 2: Runtime (minimal image)
+FROM alpine:3.19
+
+# Add ca-certificates for any HTTPS calls
+RUN apk add --no-cache ca-certificates tzdata
+
+WORKDIR /app
+
+# Copy binary from builder
+COPY --from=builder /app/bin/server .
+
+# Copy static web assets
+COPY --from=builder /app/web ./web
+
+# Copy config files
+COPY --from=builder /app/config ./config
+
+# Create data directories
+RUN mkdir -p /app/data/settlement
+
+# Non-root user for security
+RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+USER appuser
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget -qO- http://localhost:8080/health || exit 1
+
+CMD ["./server"]
+```
+
+## docker-compose.yml Requirements
+
+```yaml
+version: "3.9"
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: check-deposit-app
+    ports:
+      - "8080:8080"
+    volumes:
+      # Persist SQLite DB and settlement files on host
+      - ./data:/app/data
+    env_file:
+      - .env
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+```
+
+## .env.example Requirements
+
+The `.env.example` file MUST contain ALL required environment variables with safe defaults:
+```
+# Server
+PORT=8080
+
+# Database
+DB_PATH=/app/data/deposits.db
+
+# Settlement
+SETTLEMENT_OUTPUT_DIR=/app/data/settlement
+
+# Vendor Stub
+# Leave empty for default (CleanPass). Options: IQAPass, IQAFailBlur, IQAFailGlare,
+# MICRFailure, DuplicateDetected, AmountMismatch, CleanPass
+VENDOR_DEFAULT_SCENARIO=
+
+# EOD Cutoff (Central Time)
+EOD_CUTOFF_HOUR=18
+EOD_CUTOFF_MINUTE=30
+
+# Logging
+LOG_LEVEL=info
+```
+
+**Rules for .env files:**
+- `.env.example` is committed to git (no real secrets, just structure)
+- `.env` is in `.gitignore` (never commit real config)
+- All secrets come from env vars, NEVER hardcoded in source
+
+## Makefile Requirements
+
+The Makefile is the single source of truth for all commands:
+```makefile
+.PHONY: dev build test clean demo logs shell
+
+# ONE COMMAND SETUP — this is the entry point
+dev:
+    @echo "Starting Mobile Check Deposit System..."
+    @cp -n .env.example .env 2>/dev/null || true
+    @mkdir -p data/settlement reports
+    docker compose up --build
+
+# Build binary locally (without Docker)
+build:
+    CGO_ENABLED=1 go build -o bin/server ./cmd/server
+
+# Run all tests with race detector and coverage
+test:
+    @mkdir -p reports
+    go test ./... -race -v -coverprofile=reports/coverage.out 2>&1 | tee reports/test_output.txt
+    go tool cover -func=reports/coverage.out | tee -a reports/test_output.txt
+    @echo "Coverage report: reports/coverage.html"
+    go tool cover -html=reports/coverage.out -o reports/coverage.html
+
+# Run demo script (requires running server)
+demo:
+    @echo "Running demo against http://localhost:8080..."
+    ./scripts/demo.sh
+
+# Follow container logs
+logs:
+    docker compose logs -f app
+
+# Open shell in running container
+shell:
+    docker compose exec app sh
+
+# Remove all generated artifacts
+clean:
+    docker compose down -v
+    rm -rf bin/ data/ reports/test_output.txt reports/coverage.out reports/coverage.html
+
+# Run tests inside Docker (matches CI environment exactly)
+test-docker:
+    docker compose run --rm app go test ./... -race -v
+```
+
+## Volume Strategy
+
+Data persistence uses host-mounted volumes:
+```
+./data/
+  deposits.db          ← SQLite database (persists between container restarts)
+  settlement/
+    2024-01-15.json    ← Daily settlement files (named by processing date)
+    2024-01-16.json
+```
+
+This means:
+- Data survives `docker compose restart`
+- Data is wiped by `docker compose down -v` (intentional for clean resets)
+- Settlement files are accessible on host for inspection without entering container
+
+## Health Check Endpoint
+
+The Go server MUST implement `GET /health`:
+```go
+// Must respond within 3 seconds
+// Must return 200 OK with JSON body
+{
+    "status": "ok",
+    "time": "2024-01-15T14:30:00Z",
+    "db": "connected",
+    "version": "1.0.0"
+}
+```
+
+## CGO Note (SQLite)
+
+go-sqlite3 requires CGO. This means:
+- Local: must have gcc installed (`brew install gcc` on Mac)
+- Docker: the alpine builder stage installs `gcc musl-dev` automatically
+- The Makefile `build` command uses `CGO_ENABLED=1`
+- CI/CD must use a Go image with CGO support (not scratch)
+
+## .dockerignore
+
+Always include a `.dockerignore` to keep image small:
+```
+.git
+.gitignore
+*.md
+data/
+reports/
+bin/
+tests/fixtures/*.jpg
+.env
+```

@@ -1,0 +1,191 @@
+---
+name: Test-Driven Development (TDD)
+description: Enforces strict TDD workflow — tests must be written before implementation code
+globs:
+  - "internal/**/*.go"
+  - "cmd/**/*.go"
+  - "tests/**/*.go"
+alwaysApply: true
+---
+
+# TDD Enforcement Rules
+
+## THE PRIME DIRECTIVE
+**You MUST write the failing test BEFORE writing any implementation code.**
+This is non-negotiable. No exceptions. Not even for "trivial" functions.
+
+## Strict TDD Workflow
+
+For every feature, function, or method requested:
+
+### Step 1 — Write the test file FIRST
+```
+// ❌ WRONG — never do this
+// 1. Write service.go
+// 2. Write service_test.go
+
+// ✅ CORRECT — always do this
+// 1. Write service_test.go with failing tests
+// 2. Run: go test ./... → confirm RED (compile error or test failure)
+// 3. Write minimum implementation to make tests pass
+// 4. Run: go test ./... → confirm GREEN
+// 5. Refactor if needed, re-run tests → still GREEN
+```
+
+### Step 2 — Test file naming convention
+Every `foo.go` file MUST have a corresponding `foo_test.go` in the same package.
+```
+internal/funding/service.go      → internal/funding/service_test.go
+internal/vendor/stub.go          → internal/vendor/stub_test.go
+internal/statemachine/fsm.go     → internal/statemachine/fsm_test.go
+internal/settlement/service.go   → internal/settlement/service_test.go
+internal/reversal/service.go     → internal/reversal/service_test.go
+internal/operator/service.go     → internal/operator/service_test.go
+internal/store/sqlite.go         → internal/store/sqlite_test.go
+```
+
+### Step 3 — Test structure requirements
+Every test file MUST use this structure:
+```go
+package funding_test  // always use _test package suffix for black-box testing
+
+import (
+    "testing"
+    "github.com/stretchr/testify/assert"
+    "github.com/stretchr/testify/require"
+)
+
+func TestFeatureName_Scenario_ExpectedOutcome(t *testing.T) {
+    // ARRANGE — set up test data and dependencies
+    // ACT     — call the function under test
+    // ASSERT  — verify the outcome
+}
+```
+
+### Step 4 — Test naming convention (MANDATORY)
+Test names MUST follow: `Test[Feature]_[Scenario]_[ExpectedOutcome]`
+```go
+// ✅ Good names — tell a story
+func TestProcessDeposit_CleanCheck_TransitionsToAnalyzing(t *testing.T)
+func TestProcessDeposit_AmountExceedsLimit_ReturnsRejected(t *testing.T)
+func TestFSM_InvalidTransition_ReturnsError(t *testing.T)
+func TestReversal_FundsPostedTransfer_DeductsReturnFee(t *testing.T)
+func TestSettlement_EODAfterCutoff_UsesNextBusinessDay(t *testing.T)
+
+// ❌ Bad names — tell nothing
+func TestDeposit(t *testing.T)
+func TestFSM1(t *testing.T)
+func TestHappyPath(t *testing.T)
+```
+
+## Test Isolation Rules
+
+### Every test MUST be fully isolated
+```go
+// ✅ Each test creates its own in-memory DB
+func setupTestDB(t *testing.T) *store.SQLiteStore {
+    t.Helper()
+    db, err := store.NewSQLiteStore(":memory:")
+    require.NoError(t, err)
+    t.Cleanup(func() { db.Close() })
+    return db
+}
+
+// ❌ Never share state between tests
+var globalDB *store.SQLiteStore // NEVER do this
+```
+
+### Tests MUST NOT depend on execution order
+```go
+// ❌ Wrong — depends on another test having run first
+func TestApproveTransfer(t *testing.T) {
+    id := "hardcoded-id-from-other-test" // breaks if order changes
+}
+
+// ✅ Correct — self-contained
+func TestApproveTransfer_ValidTransfer_TransitionsToApproved(t *testing.T) {
+    db := setupTestDB(t)
+    transfer := createTestTransfer(t, db, "TEST-MICR-001") // creates its own data
+    ...
+}
+```
+
+### Tests MUST be runnable in parallel where safe
+```go
+func TestVendorStub_BlurScenario_ReturnsIQAFail(t *testing.T) {
+    t.Parallel() // add this to all unit tests
+    ...
+}
+```
+
+## What To Test (Coverage Requirements)
+
+### Required test coverage per package:
+- `internal/statemachine` — 100% of transitions (valid + invalid)
+- `internal/vendor`       — All 7 stub scenarios
+- `internal/funding`      — All business rules + edge cases
+- `internal/reversal`     — Fee calculation, ledger entries
+- `internal/settlement`   — Batch generation, file contents, cutoff logic
+- `internal/operator`     — Queue, approve, reject, audit log
+- `internal/store`        — CRUD operations for all models
+
+### Required test types:
+```
+Unit tests:      Test one function in isolation with mocked dependencies
+Integration tests: Test two or more real components together (e.g., funding + store)
+Scenario tests:  Exercise a full user-facing path end-to-end (in tests/ directory)
+```
+
+## Mock / Stub Guidelines
+
+Use interfaces for all cross-package dependencies so they can be mocked in tests:
+```go
+// ✅ Define interfaces at the consumer level
+type VendorClient interface {
+    Validate(ctx context.Context, req VendorRequest) (*VendorResponse, error)
+}
+
+// ✅ In tests, use a mock
+type mockVendorClient struct {
+    response *VendorResponse
+    err      error
+}
+func (m *mockVendorClient) Validate(_ context.Context, _ VendorRequest) (*VendorResponse, error) {
+    return m.response, m.err
+}
+```
+
+Do NOT use reflection-based mocking libraries. Hand-written mocks only (keeps it readable).
+
+## Money / Amount Testing Rules
+```go
+// ✅ Always test with int64 cents
+assert.Equal(t, int64(150000), transfer.Amount)  // $1,500.00
+
+// ❌ Never use floats in assertions
+assert.Equal(t, 1500.00, transfer.Amount) // WRONG — float comparison is unsafe
+```
+
+## Running Tests
+```bash
+# Run all tests
+go test ./... -v
+
+# Run specific package
+go test ./internal/funding/... -v
+
+# Run with race detector (always use in CI)
+go test ./... -race
+
+# Run with coverage report
+go test ./... -coverprofile=reports/coverage.out
+go tool cover -html=reports/coverage.out -o reports/coverage.html
+```
+
+## Before Submitting Any Code
+The AI assistant MUST verify:
+- [ ] Test file exists alongside every new .go file
+- [ ] All tests pass: `go test ./... -race`
+- [ ] No test is skipped with t.Skip() without a comment explaining why
+- [ ] Test names follow the naming convention
+- [ ] No global state shared between tests

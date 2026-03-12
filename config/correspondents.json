@@ -1,0 +1,12 @@
+{
+  "CORR-001": {
+    "omnibusAccountID": "OMNI-001",
+    "depositLimitCents": 500000,
+    "name": "Apex Correspondent One"
+  },
+  "CORR-002": {
+    "omnibusAccountID": "OMNI-002",
+    "depositLimitCents": 500000,
+    "name": "Apex Correspondent Two"
+  }
+}

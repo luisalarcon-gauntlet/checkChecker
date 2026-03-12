@@ -1,0 +1,186 @@
+---
+name: Go Code Style & Architecture
+description: Go idioms, package boundaries, error handling, and money handling rules
+globs:
+  - "**/*.go"
+alwaysApply: true
+---
+
+# Go Code Style & Architecture Rules
+
+## Package Boundaries (CRITICAL)
+This is a modular monolith. Packages communicate ONLY through defined interfaces.
+
+### Dependency direction (strictly enforced):
+```
+cmd/server
+    └── internal/funding
+    └── internal/vendor
+    └── internal/operator
+    └── internal/settlement
+    └── internal/reversal
+    └── internal/statemachine
+    └── internal/store
+
+// ✅ Allowed
+funding → store (via interface)
+funding → vendor (via interface)
+funding → statemachine (via interface)
+operator → store (via interface)
+operator → funding (via interface)
+settlement → store (via interface)
+reversal → store (via interface)
+
+// ❌ FORBIDDEN — circular or upward dependencies
+store → funding
+vendor → funding
+statemachine → funding
+```
+
+### Never reach across package boundaries directly:
+```go
+// ❌ Wrong — funding directly using operator's DB table
+func (s *FundingService) GetQueue() {
+    s.db.Query("SELECT * FROM operator_actions") // NEVER
+}
+
+// ✅ Correct — use the operator service interface
+type OperatorQueuer interface {
+    GetReviewQueue(ctx context.Context, filters ReviewFilters) ([]*TransferDetail, error)
+}
+```
+
+## Error Handling
+
+### Always use named sentinel errors for domain errors:
+```go
+// ✅ Define at package level
+var (
+    ErrInvalidTransition    = errors.New("statemachine: invalid status transition")
+    ErrTransferNotFound     = errors.New("store: transfer not found")
+    ErrDepositLimitExceeded = errors.New("funding: deposit amount exceeds limit")
+    ErrUnknownCorrespondent = errors.New("funding: unknown correspondent ID")
+    ErrDuplicateDeposit     = errors.New("funding: duplicate deposit detected")
+    ErrNoBatchableDeposits  = errors.New("settlement: no deposits available for batching")
+)
+```
+
+### Wrap errors with context:
+```go
+// ✅ Always wrap with context
+if err := s.store.CreateTransfer(ctx, transfer); err != nil {
+    return nil, fmt.Errorf("funding: create transfer: %w", err)
+}
+
+// ❌ Never swallow errors
+s.store.CreateTransfer(ctx, transfer) // ignoring return value
+```
+
+### Never return nil error with nil value:
+```go
+// ✅ Correct
+func GetTransfer(id string) (*Transfer, error) {
+    if id == "" {
+        return nil, ErrTransferNotFound
+    }
+    ...
+}
+
+// ❌ Wrong
+func GetTransfer(id string) (*Transfer, error) {
+    return nil, nil // caller can't distinguish "not found" from "no error"
+}
+```
+
+## Money Handling (ABSOLUTE RULES)
+
+```go
+// ✅ ALWAYS use int64 cents
+type Transfer struct {
+    Amount    int64 `json:"amount" db:"amount"` // e.g., 150000 = $1,500.00
+    ReturnFee int64 `json:"return_fee" db:"return_fee"` // 3000 = $30.00
+}
+
+// ✅ Helper for display formatting
+func FormatDollars(cents int64) string {
+    return fmt.Sprintf("$%d.%02d", cents/100, cents%100)
+}
+
+// ❌ NEVER use float64 for money
+Amount float64 // causes rounding errors in financial calculations
+```
+
+## Context Usage
+Every function that touches IO (DB, HTTP) MUST accept `context.Context` as first arg:
+```go
+// ✅ Correct
+func (s *FundingService) ProcessDeposit(ctx context.Context, req DepositRequest) (*Transfer, error)
+
+// ❌ Wrong — no context
+func (s *FundingService) ProcessDeposit(req DepositRequest) (*Transfer, error)
+```
+
+## Interface Design
+Define interfaces at the point of use (consumer), not the point of definition (provider):
+```go
+// ✅ In funding package — only what funding needs
+type VendorClient interface {
+    Validate(ctx context.Context, req VendorRequest) (*VendorResponse, error)
+}
+
+// ✅ In operator package — only what operator needs
+type TransferReader interface {
+    GetTransfer(ctx context.Context, id string) (*Transfer, error)
+    ListTransfers(ctx context.Context, filters TransferFilters) ([]*Transfer, error)
+}
+```
+
+## HTTP Handler Conventions
+```go
+// ✅ Handler structure
+func (h *Handler) HandleCreateDeposit(w http.ResponseWriter, r *http.Request) {
+    // 1. Parse + validate input
+    // 2. Call service method
+    // 3. Write response
+    // Error responses always include: { "error": "error_code", "message": "human readable" }
+}
+
+// ✅ Status codes
+// 201 Created    — new resource created
+// 200 OK         — read/update success
+// 422 Unprocessable — validation/business rule failure (not 400)
+// 404 Not Found  — resource not found
+// 500 Internal   — unexpected server error (log the real error, return generic message)
+```
+
+## Logging Rules
+```go
+// ✅ Use structured logging (log/slog - stdlib Go 1.21+)
+slog.Info("deposit submitted", "transfer_id", id, "account_id", accountID, "amount_cents", amount)
+slog.Error("vendor validation failed", "transfer_id", id, "scenario", scenario, "error", err)
+
+// ❌ Never log PII
+slog.Info("deposit", "ssn", ssn)           // NEVER
+slog.Info("deposit", "full_name", name)     // NEVER
+slog.Info("deposit", "check_image", image)  // NEVER — also too large
+```
+
+## UUID Generation
+Always use `github.com/google/uuid` for IDs:
+```go
+import "github.com/google/uuid"
+
+id := uuid.New().String() // always use this, never hand-roll IDs
+```
+
+## Time Handling
+```go
+// ✅ Always store UTC in DB, convert to CT only for EOD cutoff logic
+now := time.Now().UTC()
+
+// ✅ EOD cutoff check
+centralTime, _ := time.LoadLocation("America/Chicago")
+nowCT := time.Now().In(centralTime)
+cutoff := time.Date(nowCT.Year(), nowCT.Month(), nowCT.Day(), 18, 30, 0, 0, centralTime)
+isAfterCutoff := nowCT.After(cutoff)
+```
